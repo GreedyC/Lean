@@ -133,6 +133,72 @@ namespace QuantConnect.Tests.Common.Orders.Fills
             Assert.IsTrue(fill.Message.StartsWith(message, StringComparison.InvariantCultureIgnoreCase));
         }
 
+        [TestCase(-100)]
+        [TestCase(100)]
+        public void MarketFillDoesNotUseTheOtherSideOfAOneSidedQuoteBar(int quantity)
+        {
+            var configTradeBar = CreateTradeBarConfig(Symbols.SPY);
+            var configQuoteBar = new SubscriptionDataConfig(configTradeBar, typeof(QuoteBar));
+            var configProvider = new MockSubscriptionDataConfigProvider(configQuoteBar);
+            configProvider.SubscriptionDataConfigs.Add(configTradeBar);
+            var equity = CreateEquity(configTradeBar);
+            equity.SetLocalTimeKeeper(TimeKeeper.GetLocalTimeKeeper(TimeZones.NewYork));
+
+            var order = new MarketOrder(Symbols.SPY, quantity, Noon.ConvertToUtc(equity.Exchange.TimeZone));
+            var parameters = new FillModelParameters(equity, order, configProvider, Time.OneHour, null);
+
+            // A sell order needs the bid and a buy order needs the ask
+            var barTime = Noon.AddMinutes(-1);
+            var bidBar = quantity > 0 ? new Bar(95m, 95m, 95m, 95m) : null;
+            var askBar = quantity < 0 ? new Bar(105m, 105m, 105m, 105m) : null;
+            equity.SetMarketPrice(new QuoteBar(barTime, Symbols.SPY, bidBar, 100, askBar, 100));
+
+            // Without trades there is no price for this side
+            Assert.Throws<InvalidOperationException>(() => equity.FillModel.Fill(parameters));
+
+            equity.SetMarketPrice(new TradeBar(barTime, Symbols.SPY, 101m, 101m, 101m, 101m, 100));
+
+            var fill = equity.FillModel.Fill(parameters).Single();
+            Assert.AreEqual(OrderStatus.Filled, fill.Status);
+            Assert.AreEqual(order.Quantity, fill.FillQuantity);
+            Assert.AreEqual(101m, fill.FillPrice);
+            Assert.IsTrue(fill.Message.StartsWith("Warning: No quote information", StringComparison.InvariantCultureIgnoreCase));
+
+            // The next bar has both sides
+            equity.SetMarketPrice(new QuoteBar(barTime, Symbols.SPY, new Bar(99m, 99m, 99m, 99m), 100, new Bar(103m, 103m, 103m, 103m), 100));
+
+            fill = equity.FillModel.Fill(parameters).Single();
+            Assert.AreEqual(quantity > 0 ? 103m : 99m, fill.FillPrice);
+            Assert.IsEmpty(fill.Message);
+        }
+
+        [TestCase(-100, 102)]
+        [TestCase(100, 98)]
+        public void LimitIfTouchedFillDoesNotUseTheOtherSideOfAOneSidedQuoteBar(int quantity, decimal limitPrice)
+        {
+            var configTradeBar = CreateTradeBarConfig(Symbols.SPY);
+            var configQuoteBar = new SubscriptionDataConfig(configTradeBar, typeof(QuoteBar));
+            var configProvider = new MockSubscriptionDataConfigProvider(configQuoteBar);
+            configProvider.SubscriptionDataConfigs.Add(configTradeBar);
+            var equity = CreateEquity(configTradeBar);
+            equity.SetLocalTimeKeeper(TimeKeeper.GetLocalTimeKeeper(TimeZones.NewYork));
+
+            var orderTime = Noon.AddMinutes(-2).ConvertToUtc(equity.Exchange.TimeZone);
+            var order = new LimitIfTouchedOrder(Symbols.SPY, quantity, 100m, limitPrice, orderTime);
+
+            // The trigger is touched, but only the other side of the book reaches the limit
+            var barTime = Noon.AddMinutes(-1);
+            var bidBar = quantity > 0 ? new Bar(95m, 95m, 95m, 95m) : null;
+            var askBar = quantity < 0 ? new Bar(105m, 105m, 105m, 105m) : null;
+            equity.SetMarketPrice(new TradeBar(barTime, Symbols.SPY, 100m, 100m, 100m, 100m, 100));
+            equity.SetMarketPrice(new QuoteBar(barTime, Symbols.SPY, bidBar, 100, askBar, 100));
+
+            var fill = equity.FillModel.Fill(new FillModelParameters(equity, order, configProvider, Time.OneHour, null)).Single();
+            Assert.IsTrue(order.TriggerTouched);
+            Assert.AreEqual(OrderStatus.None, fill.Status);
+            Assert.AreEqual(0, fill.FillQuantity);
+        }
+
         [Test]
         public void PerformsStopLimitFillBuy()
         {
